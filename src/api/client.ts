@@ -9,10 +9,20 @@ import type {
 } from '../types';
 
 const SESSION_TOKEN_KEY = 'elislah_tab_session_token';
+const GAS_WEBAPP_URL = String(import.meta.env.VITE_GAS_WEBAPP_URL || '').trim();
+const GAS_API_SECRET = String(import.meta.env.VITE_GAS_API_SECRET || '').trim();
+
+export function isDirectGasMode(): boolean {
+  return GAS_WEBAPP_URL.length > 0;
+}
 
 export function getSessionToken(): string {
   try {
-    return window.sessionStorage.getItem(SESSION_TOKEN_KEY) || '';
+    return (
+      window.sessionStorage.getItem(SESSION_TOKEN_KEY) ||
+      window.localStorage.getItem(SESSION_TOKEN_KEY) ||
+      ''
+    );
   } catch {
     return '';
   }
@@ -24,21 +34,102 @@ export function setSessionToken(token: string) {
       window.sessionStorage.setItem(SESSION_TOKEN_KEY, token);
     } else {
       window.sessionStorage.removeItem(SESSION_TOKEN_KEY);
+      window.localStorage.removeItem(SESSION_TOKEN_KEY);
     }
   } catch {
     // ignore storage errors
   }
 }
 
-async function apiFetch<T>(url: string, options: RequestInit = {}): Promise<T> {
+interface ApiFetchOptions extends RequestInit {
+  action?: string;
+  params?: Record<string, unknown>;
+}
+
+function parseRouteAndParams(
+  url: string,
+  extraParams?: Record<string, unknown>
+): { route: string; params: Record<string, unknown> } {
+  const [route, queryString] = url.split('?');
+  const params: Record<string, unknown> = { ...(extraParams || {}) };
+  if (queryString) {
+    const searchParams = new URLSearchParams(queryString);
+    searchParams.forEach((value, key) => {
+      params[key] = value;
+    });
+  }
+  return { route, params };
+}
+
+function parseBodyPayload(body: BodyInit | null | undefined): Record<string, unknown> {
+  if (!body || typeof body !== 'string') return {};
+  try {
+    const parsed = JSON.parse(body);
+    return parsed && typeof parsed === 'object' ? (parsed as Record<string, unknown>) : {};
+  } catch {
+    return {};
+  }
+}
+
+async function gasFetch<T>(url: string, options: ApiFetchOptions = {}): Promise<T> {
   const token = getSessionToken();
+  const method = String(options.method || 'GET').toUpperCase();
+  const { route, params } = parseRouteAndParams(url, options.params);
+  const payload = parseBodyPayload(options.body);
+
+  // إرسال POST بترويسة text/plain;charset=utf-8 حصرياً لتجنب طلبات CORS Preflight (OPTIONS) في Google Apps Script
+  const res = await fetch(GAS_WEBAPP_URL, {
+    method: 'POST',
+    credentials: 'omit',
+    redirect: 'follow',
+    headers: {
+      'Content-Type': 'text/plain;charset=utf-8'
+    },
+    body: JSON.stringify({
+      route,
+      action: options.action || route,
+      method,
+      secret: GAS_API_SECRET,
+      token,
+      payload,
+      params
+    })
+  });
+
+  const text = await res.text();
+  let data: Record<string, unknown> = {};
+  try {
+    data = JSON.parse(text) as Record<string, unknown>;
+  } catch {
+    throw new Error('استجابة غير صالحة من خادم Google Apps Script. تأكد من نشر Web App بصلاحية "Anyone".');
+  }
+
+  const statusCode = typeof data.status === 'number' ? data.status : res.status;
+  if (statusCode === 401 && route !== '/api/auth/login') {
+    setSessionToken('');
+  }
+  if (!res.ok || data.ok === false) {
+    throw new Error(
+      String(data.error || data.message || `خطأ في الاتصال (${statusCode})`)
+    );
+  }
+  return data as T;
+}
+
+async function apiFetch<T>(url: string, options: ApiFetchOptions = {}): Promise<T> {
+  if (GAS_WEBAPP_URL) {
+    return gasFetch<T>(url, options);
+  }
+
+  const token = getSessionToken();
+  const { action: _action, params: _params, ...fetchOptions } = options;
   const res = await fetch(url, {
-    ...options,
+    ...fetchOptions,
     credentials: 'omit',
     headers: {
       'Content-Type': 'application/json',
       ...(token ? { Authorization: `Bearer ${token}` } : {}),
-      ...(options.headers || {})
+      ...(fetchOptions.headers || {})
     }
   });
   const data = await res.json().catch(() => ({}));
@@ -56,6 +147,7 @@ export const api = {
     const res = await apiFetch<{ ok: true; token: string; user: AuthUser; connection: ConnectionInfo }>(
       '/api/auth/login',
       {
+        action: 'login',
         method: 'POST',
         body: JSON.stringify({ username, password })
       }
@@ -66,32 +158,45 @@ export const api = {
 
   async logout() {
     try {
-      await apiFetch<{ ok: true }>('/api/auth/logout', { method: 'POST' });
+      await apiFetch<{ ok: true }>('/api/auth/logout', {
+        action: 'logout',
+        method: 'POST'
+      });
     } finally {
       setSessionToken('');
     }
   },
 
   me() {
-    return apiFetch<{ ok: true; user: AuthUser; connection: ConnectionInfo }>('/api/auth/me');
+    return apiFetch<{ ok: true; user: AuthUser; connection: ConnectionInfo }>('/api/auth/me', {
+      action: 'me',
+      method: 'GET'
+    });
   },
 
   changeOwnerPassword(newPassword: string) {
     return apiFetch<{ ok: true; message: string }>('/api/auth/change-owner-password', {
+      action: 'changeOwnerPassword',
       method: 'POST',
       body: JSON.stringify({ newPassword })
     });
   },
 
   getSheet(sheetName: OperationalSheetName) {
-    return apiFetch<SheetResponse>(`/api/volunteers/sheets/${encodeURIComponent(sheetName)}`);
+    return apiFetch<SheetResponse>(`/api/volunteers/sheets/${encodeURIComponent(sheetName)}`, {
+      action: 'getSheet',
+      method: 'GET',
+      params: { sheetName }
+    });
   },
 
   updateRow(sheetName: OperationalSheetName, rowIndex: number, updates: Record<string, unknown>) {
     return apiFetch<{ ok: true; rowIndex: number }>(
       `/api/volunteers/sheets/${encodeURIComponent(sheetName)}/rows/${rowIndex}`,
       {
+        action: 'updateRow',
         method: 'PATCH',
+        params: { sheetName, rowIndex },
         body: JSON.stringify({ updates })
       }
     );
@@ -100,7 +205,11 @@ export const api = {
   singleTransfer(sheetName: OperationalSheetName, rowIndex: number) {
     return apiFetch<{ ok: true; movedCount: number; from: string; to: string; volunteerName: string }>(
       `/api/volunteers/sheets/${encodeURIComponent(sheetName)}/rows/${rowIndex}/transfer`,
-      { method: 'POST' }
+      {
+        action: 'singleTransfer',
+        method: 'POST',
+        params: { sheetName, rowIndex }
+      }
     );
   },
 
@@ -110,7 +219,10 @@ export const api = {
       totalMoved: number;
       skipped: number;
       breakdown: Record<string, number>;
-    }>('/api/volunteers/batch-transfer/form', { method: 'POST' });
+    }>('/api/volunteers/batch-transfer/form', {
+      action: 'batchTransferForm',
+      method: 'POST'
+    });
   },
 
   batchTransferStatus() {
@@ -118,7 +230,10 @@ export const api = {
       ok: true;
       totalMoved: number;
       movements: Array<{ name: string; from: string; to: string }>;
-    }>('/api/volunteers/batch-transfer/status', { method: 'POST' });
+    }>('/api/volunteers/batch-transfer/status', {
+      action: 'batchTransferStatus',
+      method: 'POST'
+    });
   },
 
   transferAccepted() {
@@ -127,7 +242,10 @@ export const api = {
       transferredCount: number;
       skippedCount: number;
       transferred: Array<{ name: string; code: string; department: string; governorate: string }>;
-    }>('/api/volunteers/transfer-accepted', { method: 'POST' });
+    }>('/api/volunteers/transfer-accepted', {
+      action: 'transferAccepted',
+      method: 'POST'
+    });
   },
 
   transferToDepartment(sheetName: OperationalSheetName, rowIndex: number) {
@@ -139,16 +257,24 @@ export const api = {
       governorate: string;
     }>(
       `/api/volunteers/sheets/${encodeURIComponent(sheetName)}/rows/${rowIndex}/transfer-to-department`,
-      { method: 'POST' }
+      {
+        action: 'transferToDepartment',
+        method: 'POST',
+        params: { sheetName, rowIndex }
+      }
     );
   },
 
   listUsers() {
-    return apiFetch<{ ok: true; users: ManagedUser[] }>('/api/users');
+    return apiFetch<{ ok: true; users: ManagedUser[] }>('/api/users', {
+      action: 'listUsers',
+      method: 'GET'
+    });
   },
 
   upsertUser(user: Partial<AuthUser> & { password?: string }) {
     return apiFetch<{ ok: true; action: 'created' | 'updated'; username: string }>('/api/users', {
+      action: 'upsertUser',
       method: 'POST',
       body: JSON.stringify(user)
     });
@@ -156,12 +282,17 @@ export const api = {
 
   deleteUser(username: string) {
     return apiFetch<{ ok: true; deleted: string }>(`/api/users/${encodeURIComponent(username)}`, {
-      method: 'DELETE'
+      action: 'deleteUser',
+      method: 'DELETE',
+      params: { username }
     });
   },
 
   listExternalModules() {
-    return apiFetch<{ ok: true; modules: DepartmentModule[] }>('/api/departments/modules');
+    return apiFetch<{ ok: true; modules: DepartmentModule[] }>('/api/departments/modules', {
+      action: 'listExternalModules',
+      method: 'GET'
+    });
   },
 
   getExternalSheet(moduleId: string) {
@@ -171,6 +302,10 @@ export const api = {
       headers: string[];
       rows: VolunteerRow[];
       syncedAt: string;
-    }>(`/api/departments/modules/${encodeURIComponent(moduleId)}`);
+    }>(`/api/departments/modules/${encodeURIComponent(moduleId)}`, {
+      action: 'getExternalSheet',
+      method: 'GET',
+      params: { moduleId }
+    });
   }
 };

@@ -5,10 +5,12 @@ interface LogoProps {
   compact?: boolean;
 }
 
+const BASE_URL = (import.meta.env.BASE_URL || '/').replace(/\/?$/, '/');
+
 const FALLBACK_SOURCES = [
-  '/assets/elislah_logo.png',
-  '/assets/elislah_logo.jpg',
-  '/assets/elislah_logo.webp'
+  `${BASE_URL}assets/elislah_logo.png`,
+  `${BASE_URL}assets/elislah_logo.jpg`,
+  `${BASE_URL}assets/elislah_logo.webp`
 ];
 
 export const Logo: React.FC<LogoProps> = ({ className = '', compact = false }) => {

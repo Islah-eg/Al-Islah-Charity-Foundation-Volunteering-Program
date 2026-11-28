@@ -2,6 +2,7 @@ import { defineConfig } from 'vite';
 import react from '@vitejs/plugin-react';
 
 export default defineConfig({
+  base: '/Al-Islah-Charity-Foundation-Volunteering-Program/',
   plugins: [react()],
   server: {
     port: 5173,
